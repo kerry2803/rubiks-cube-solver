@@ -385,7 +385,7 @@ function solveMulti(orig, s0) {
   for (const [vname, sig, inv, str] of VARIANTS) {
     let root = fromFacelets(str);
     if (inv) root = invertCube(root);
-    const sol = solveCube(root, 400000);
+    const sol = solveCube(root, 300000);
     if (!sol) continue;
     const mapped = mapBack(sol, sig, inv);
     let st = orig;
@@ -395,19 +395,35 @@ function solveMulti(orig, s0) {
   if (!results.length) return null;
   results.sort((a, b) => a.best.length - b.best.length);
   const top = results[0];
-  const r2 = solveCube(top.root, 1000000);
-  const used2 = nodes; // solveCube resets the global node counter per call
-  if (r2 && r2.length < top.best.length) top.best = r2;
-  if (results[1] && used2 < 500000) {
-    const sec = results[1];
-    const r3 = solveCube(sec.root, 500000);
-    if (r3 && r3.length < sec.best.length) sec.best = r3;
+  let bestSol = mapBack(top.best, top.sig, top.inv);
+  // Deep stage: length-20 cubes get 3M on best variant; length-19 cubes get 2M.
+  let deepBudget = 0;
+  if (bestSol.length >= 20) deepBudget = 3000000;
+  else if (bestSol.length === 19) deepBudget = 2000000;
+  if (deepBudget > 0) {
+    const r = solveCube(top.root, deepBudget);
+    if (r && r.length < top.best.length) {
+      const sol = mapBack(r, top.sig, top.inv);
+      let st = orig;
+      for (const m of sol) st = applyMove(st, m);
+      if (isSolved(st)) bestSol = sol;
+    }
   }
-  results.sort((a, b) => a.best.length - b.best.length);
-  const finalSol = mapBack(results[0].best, results[0].sig, results[0].inv);
+  // Second-variant deep run when screening was clearly bad (best >= 21):
+  // the best variant may have been misidentified at screening budget.
+  if (results[1] && bestSol.length >= 20 && results[0].best.length >= 21) {
+    const sec = results[1];
+    const r2 = solveCube(sec.root, deepBudget > 0 ? deepBudget : 3000000);
+    if (r2 && r2.length < bestSol.length) {
+      const sol = mapBack(r2, sec.sig, sec.inv);
+      let st = orig;
+      for (const m of sol) st = applyMove(st, m);
+      if (isSolved(st)) bestSol = sol;
+    }
+  }
   let st = orig;
-  for (const m of finalSol) st = applyMove(st, m);
-  return isSolved(st) ? finalSol : null;
+  for (const m of bestSol) st = applyMove(st, m);
+  return isSolved(st) ? bestSol : null;
 }
 
 // ---------- main ----------
