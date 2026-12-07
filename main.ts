@@ -193,13 +193,32 @@ function faceAllowed(face, lastFace) {
 
 // Phase 2: IDA* over the 10 G1 moves. Returns the move list, or null.
 const p2path = new Int32Array(24);
+// Scratch candidate buffers (per depth level) to avoid per-node allocation.
+// Phase 1 and phase 2 each get their own buffer: phase 2 runs inside phase 1's
+// callback, so sharing would clobber the outer candidate list.
+// 20 slots per depth: the phase-1 root node has 18 candidates (no face prune).
+function makeSCR() {
+  const n = 24 * 20;
+  return { ch: new Int32Array(n), m: new Int32Array(n), a: new Int32Array(n), b: new Int32Array(n), c: new Int32Array(n), cnt: new Int32Array(24) };
+}
+const SCR1 = makeSCR(), SCR2 = makeSCR();
+function insertCand(SCR, depth, ch, m, a, b, c) {
+  const base = depth * 20;
+  let k = SCR.cnt[depth]++;
+  while (k > 0 && SCR.ch[base + k - 1] > ch) {
+    SCR.ch[base + k] = SCR.ch[base + k - 1]; SCR.m[base + k] = SCR.m[base + k - 1];
+    SCR.a[base + k] = SCR.a[base + k - 1]; SCR.b[base + k] = SCR.b[base + k - 1]; SCR.c[base + k] = SCR.c[base + k - 1];
+    k--;
+  }
+  SCR.ch[base + k] = ch; SCR.m[base + k] = m; SCR.a[base + k] = a; SCR.b[base + k] = b; SCR.c[base + k] = c;
+}
 function phase2(cp, ep, sp, limit) {
   function dfs(depth, lastFace) {
     tick();
     const h = h2of(cp, ep, sp);
     if (h === 0) return depth;
     if (depth + h > limit) return -1;
-    const cands = [];
+    SCR2.cnt[depth] = 0;
     for (let mi = 0; mi < 10; mi++) {
       const m = MOVES_G1[mi];
       const face = (m / 3) | 0;
@@ -207,10 +226,11 @@ function phase2(cp, ep, sp, limit) {
       const ncp = cpMove[cp][mi], nep = epMove[ep][mi], nsp = spMove[sp][mi];
       const ch = h2of(ncp, nep, nsp);
       if (depth + 1 + ch > limit) continue;
-      cands.push([ch, mi, ncp, nep, nsp]);
+      insertCand(SCR2, depth, ch, mi, ncp, nep, nsp);
     }
-    cands.sort((a, b) => a[0] - b[0]);
-    for (const [, mi, ncp, nep, nsp] of cands) {
+    const base2 = depth * 20, n2 = SCR2.cnt[depth];
+    for (let ci = 0; ci < n2; ci++) {
+      const mi = SCR2.m[base2 + ci], ncp = SCR2.a[base2 + ci], nep = SCR2.b[base2 + ci], nsp = SCR2.c[base2 + ci];
       const m = MOVES_G1[mi];
       const ocp = cp, oep = ep, osp = sp;
       cp = ncp; ep = nep; sp = nsp; p2path[depth] = m;
@@ -244,17 +264,18 @@ function solveCube(root, budget) {
         return cb(Array.from(path.slice(0, depth)), cpOf(st[0]), ep8Of(st[2]), spOf(st[2]));
       }
       if (depth + h > D1) return false;
-      const cands = [];
+      SCR1.cnt[depth] = 0;
       for (let m = 0; m < 18; m++) {
         const face = (m / 3) | 0;
         if (!faceAllowed(face, lastFace)) continue;
         const ntw = twistMove[tw][m], nfl = flipMove[fl][m], nsl = sliceMove[sl][m];
         const ch = h1of(ntw, nfl, nsl);
         if (depth + 1 + ch > D1) continue;
-        cands.push([ch, m, ntw, nfl, nsl]);
+        insertCand(SCR1, depth, ch, m, ntw, nfl, nsl);
       }
-      cands.sort((a, b) => a[0] - b[0]);
-      for (const [, m, ntw, nfl, nsl] of cands) {
+      const base1 = depth * 20, n1 = SCR1.cnt[depth];
+      for (let ci = 0; ci < n1; ci++) {
+        const m = SCR1.m[base1 + ci], ntw = SCR1.a[base1 + ci], nfl = SCR1.b[base1 + ci], nsl = SCR1.c[base1 + ci];
         path[depth] = m;
         if (dfs(depth + 1, ntw, nfl, nsl, (m / 3) | 0)) return true;
       }
@@ -289,15 +310,63 @@ function solveCube(root, budget) {
   return best;
 }
 
+// ---------- multi-axis driver ----------
+// Solving the inverse cube (and inverting the resulting move sequence) often
+// yields a shorter solution than solving the cube directly, because the
+// two-phase search explores a different part of the space. The R/F axis
+// renames were measured and never found a first solution within budget, so
+// only the identity and inverse variants are used.
+function invertCube(st) {
+  const [cp, co, ep, eo] = st;
+  const ncp = new Array(8), nco = new Array(8), nep = new Array(12), neo = new Array(12);
+  for (let i = 0; i < 8; i++) { ncp[cp[i]] = i; nco[cp[i]] = (3 - co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { nep[ep[i]] = i; neo[ep[i]] = eo[i]; }
+  return [ncp, nco, nep, neo];
+}
+function mapBack(best, inv) {
+  if (!inv) return best.slice();
+  return best.slice().reverse().map((m) => ((m / 3) | 0) * 3 + (m % 3 === 0 ? 2 : m % 3 === 2 ? 0 : 1));
+}
+function isSolved(st) {
+  return st[0].every((v, i) => v === i) && st[1].every((v) => v === 0) && st[2].every((v, i) => v === i) && st[3].every((v) => v === 0);
+}
+function solveMulti(orig) {
+  const results = [];
+  for (const inv of [false, true]) {
+    const root = inv ? invertCube(orig) : orig;
+    const sol = solveCube(root, 200000);
+    if (!sol) continue;
+    const mapped = mapBack(sol, inv);
+    let st = orig;
+    for (const m of mapped) st = applyMove(st, m);
+    if (isSolved(st)) results.push({ inv, root, best: sol });
+  }
+  if (!results.length) return null;
+  results.sort((a, b) => a.best.length - b.best.length);
+  const top = results[0];
+  const r2 = solveCube(top.root, 2000000);
+  const used2 = nodes; // solveCube resets the global node counter per call
+  if (r2 && r2.length < top.best.length) top.best = r2;
+  if (results[1] && used2 < 600000) {
+    const sec = results[1];
+    const r3 = solveCube(sec.root, 1000000);
+    if (r3 && r3.length < sec.best.length) sec.best = r3;
+  }
+  results.sort((a, b) => a.best.length - b.best.length);
+  const finalSol = mapBack(results[0].best, results[0].inv);
+  let st = orig;
+  for (const m of finalSol) st = applyMove(st, m);
+  return isSolved(st) ? finalSol : null;
+}
+
 // ---------- main ----------
-const NODES_PER_CUBE = 1500000;
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
   const s = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
   const root = fromFacelets(s);
-  let sol = solveCube(root, NODES_PER_CUBE);
-  if (!sol) sol = solveCube(root, NODES_PER_CUBE * 4); // rare fallback: more nodes
+  let sol = solveMulti(root);
+  if (!sol) sol = solveCube(root, 6000000); // rare fallback: more nodes, single axis
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), sol ? sol.map(moveName).join(' ') + '\n' : '\n');
 }
